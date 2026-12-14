@@ -5,14 +5,13 @@ import sys
 from g_python.gextension import Extension
 from g_python.hmessage import Direction, HMessage
 from g_python.hpacket import HPacket
-from g_python.hparsers import HEntity, HEntityType
 
 from trvext.commands import Alert, AlertToggles, CommandProcessor
 from trvext.config import EXTENSION_INFO, WAVE_EXPRESSION, Packets, Settings
 from trvext.console import Tag, log
 from trvext.desktop import DesktopAlerter
 from trvext.notifier import Alerter, Notifier, PacketSender
-from trvext.parsers import parse_user_updates
+from trvext.parsers import parse_user_updates, parse_users
 from trvext.room import Room, User, is_behind, region
 from trvext.text import PendingTexts, decode_text
 
@@ -84,21 +83,31 @@ class TrvExtension:
     def on_users(self, message: HMessage) -> None:
         """Handle ``{in:Users}``: add every player who entered the room.
 
-        Pets and bots are ignored.
+        On entering a room this packet carries everyone already there.
+        It is fully parsed before anything is applied, so a packet with an
+        unexpected layout adds nobody; that case is logged. Pets and bots
+        are ignored.
 
         Args:
             message: The intercepted packet.
         """
-        for entity in HEntity.parse(message.packet):
-            if entity.entity_type != HEntityType.HABBO:
-                continue
+        try:
+            entered = parse_users(message.packet)
+        except (ValueError, IndexError) as error:
+            log(
+                Tag.WARNING,
+                f"Users em formato inesperado ({error}); jogadores não adicionados",
+            )
+            return
+        for entry in entered:
             user = User(
-                user_id=entity.id,
-                name=decode_text(entity.name),
-                motto=decode_text(entity.motto),
-                index=entity.index,
-                x=entity.tile.x,
-                y=entity.tile.y,
+                user_id=entry.user_id,
+                name=decode_text(entry.name),
+                motto=decode_text(entry.motto),
+                index=entry.index,
+                x=entry.x,
+                y=entry.y,
+                direction=entry.direction,
             )
             self.room.add(user)
             log(Tag.JOINED, f"{user.describe()}  | {len(self.room)} no quarto")

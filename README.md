@@ -83,7 +83,7 @@ can start it, from any folder.
 | `../trvext.py`  | Launcher: runs the extension with the project's venv |
 | `extension.py`  | Packet handlers and the `main` entry point         |
 | `room.py`       | Room model: players, positions, "behind" check     |
-| `parsers.py`    | Validating parser for `UserUpdate`                 |
+| `parsers.py`    | Validating parsers for `Users` and `UserUpdate`    |
 | `commands.py`   | Alert toggles and chat commands                    |
 | `notifier.py`   | Local notice whispers and desktop alert dispatch   |
 | `desktop/`      | Window flashing and alert sound (Linux/X11, Windows) |
