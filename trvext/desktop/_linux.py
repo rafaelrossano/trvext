@@ -1,4 +1,4 @@
-"""Desktop alerts: flash the Habbo window and play a sound (Linux/X11).
+"""Linux/X11 backend for desktop alerts.
 
 Relies on the ``ss``, ``wmctrl``, ``xprop`` and ``paplay`` command-line
 tools, and must run as the desktop user, not as root, to reach the user's
@@ -6,14 +6,16 @@ windows and audio session.
 """
 
 import subprocess
-import threading
-import time
 from pathlib import Path
 
-from trvext.console import Tag, log
+#: X11 window id as printed by ``wmctrl``, e.g. ``0x06000003``.
+WindowId = str
 
 #: Errors raised when one of the command-line tools is missing or fails.
-_TOOL_ERRORS = (OSError, subprocess.CalledProcessError)
+ERRORS: tuple[type[Exception], ...] = (OSError, subprocess.CalledProcessError)
+
+#: Sound played on alerts unless the settings say otherwise.
+DEFAULT_SOUND = Path("/usr/share/sounds/freedesktop/stereo/message-new-instant.oga")
 
 
 def _run(*command: str) -> str:
@@ -116,96 +118,14 @@ def is_window_focused(window_id: str) -> bool:
     return int(output.rsplit("#", 1)[-1].strip(), 16) == int(window_id, 16)
 
 
-def play_sound(path: Path) -> bool:
+def play_sound(path: Path) -> None:
     """Play a sound file through the session's audio server and wait for it.
 
     Args:
         path: Sound file to play.
 
-    Returns:
-        True if the sound played; False if it failed (a warning is logged).
+    Raises:
+        OSError: If ``paplay`` cannot be started.
+        subprocess.CalledProcessError: If ``paplay`` fails.
     """
-    try:
-        _run("paplay", str(path))
-        return True
-    except _TOOL_ERRORS as error:
-        log(Tag.WARNING, f"Não foi possível tocar o som: {error}")
-        return False
-
-
-class DesktopAlerter:
-    """Flashes the Habbo window and rings until the user opens it.
-
-    Only one ringing loop runs at a time: alerts raised while it rings only
-    flash the window again.
-
-    Args:
-        sound: Sound to play, or ``None`` to only flash the window.
-        interval: Pause, in seconds, between repetitions of the sound.
-    """
-
-    def __init__(self, sound: Path | None, interval: float) -> None:
-        """Configure the alert sound and its repetition interval."""
-        self._sound = sound
-        self._interval = interval
-        self._ringing = threading.Lock()
-
-    def alert(self) -> None:
-        """Start an alert in the background and return immediately.
-
-        Packet handlers hold their packet until they return, and the
-        desktop tools take from milliseconds to seconds, so the work runs on
-        a separate thread.
-        """
-        threading.Thread(target=self._run_alert, daemon=True).start()
-
-    def _run_alert(self) -> None:
-        """Flash the window, then ring until it is focused."""
-        window_id = self._flash_habbo_window()
-        if self._sound is None or not self._ringing.acquire(blocking=False):
-            return
-        try:
-            # Ring at least once, even if the window is already focused.
-            while play_sound(self._sound) and self._should_keep_ringing(window_id):
-                time.sleep(self._interval)
-        finally:
-            self._ringing.release()
-
-    @staticmethod
-    def _flash_habbo_window() -> str | None:
-        """Flash the intercepted client's window.
-
-        Returns:
-            The window id, or ``None`` if it was not found or the tools
-            failed (a warning is logged in both cases).
-        """
-        try:
-            window_id = find_habbo_window()
-            if window_id is None:
-                log(Tag.WARNING, "Janela do Habbo conectada ao G-Earth não encontrada")
-                return None
-            flash_window(window_id)
-            return window_id
-        except _TOOL_ERRORS as error:
-            log(Tag.WARNING, f"Não foi possível piscar a janela do Habbo: {error}")
-            return None
-
-    @staticmethod
-    def _should_keep_ringing(window_id: str | None) -> bool:
-        """Decide whether the sound should play again.
-
-        Stops whenever the answer is uncertain (unknown window, tool error,
-        window closed or client disconnected) so it never rings forever.
-
-        Args:
-            window_id: Window flashed by the current alert.
-
-        Returns:
-            True while the window still exists and is not focused.
-        """
-        if window_id is None:
-            return False
-        try:
-            return find_habbo_window() == window_id and not is_window_focused(window_id)
-        except (*_TOOL_ERRORS, ValueError):
-            return False
+    _run("paplay", str(path))

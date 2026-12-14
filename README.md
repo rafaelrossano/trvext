@@ -33,8 +33,11 @@ hotel.
 ## Requirements
 
 - Python 3.11+
-- Linux with an X11 session and the `ss`, `wmctrl`, `xprop` and `paplay`
-  tools (used for desktop alerts)
+- For desktop alerts, one of:
+  - Linux with an X11 session and the `ss`, `wmctrl`, `xprop` and `paplay`
+    tools;
+  - Windows 10 or later (nothing to install: the standard library is
+    enough). The alert sound must be a WAV file.
 
 ## Setup
 
@@ -43,14 +46,26 @@ python3 -m venv venv
 venv/bin/pip install -r requirements.txt
 ```
 
+On Windows (PowerShell or `cmd`):
+
+```bat
+py -m venv venv
+venv\Scripts\pip install -r requirements.txt
+```
+
 ## Running
 
-Start G-Earth, then run the extension as your desktop user (not as root, or
-it cannot reach your windows and audio):
+Start G-Earth, then run the extension as your desktop user (on Linux not as
+root, or it cannot reach your windows and audio):
 
 ```bash
-venv/bin/python -m trvext -p 9092
+python3 trvext.py -p 9092
 ```
+
+On Windows: `py trvext.py -p 9092`.
+
+`trvext.py` uses the `venv` next to it when there is one, so any Python 3.11+
+can start it, from any folder.
 
 `9092` is G-Earth's extension port. Approve the connection in G-Earth's dialog.
 
@@ -65,12 +80,13 @@ venv/bin/python -m trvext -p 9092
 
 | Module          | Responsibility                                     |
 |-----------------|----------------------------------------------------|
+| `../trvext.py`  | Launcher: runs the extension with the project's venv |
 | `extension.py`  | Packet handlers and the `main` entry point         |
 | `room.py`       | Room model: players, positions, "behind" check     |
 | `parsers.py`    | Validating parser for `UserUpdate`                 |
 | `commands.py`   | Alert toggles and chat commands                    |
 | `notifier.py`   | Local notice whispers and desktop alert dispatch   |
-| `desktop.py`    | Window flashing and alert sound (Linux/X11)        |
+| `desktop/`      | Window flashing and alert sound (Linux/X11, Windows) |
 | `text.py`       | Packet text decoding and echo recognition          |
 | `console.py`    | Coloured terminal log                              |
 | `config.py`     | Metadata, packet identifiers and settings          |
