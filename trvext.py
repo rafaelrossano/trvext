@@ -3,6 +3,7 @@
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -31,13 +32,69 @@ USER_REMOVE_PACKET = "UserRemove"  # {in:UserRemove}: alguém saiu (traz o índi
 ROOM_READY_PACKET = "RoomReady"  # {in:RoomReady}: entrou em outro quarto
 USER_CHANGE_PACKET = "UserChange"  # {in:UserChange}: trocou visual, gênero ou motto
 USER_UPDATE_PACKET = "UserUpdate"  # {in:UserUpdate}: posição/movimento dos usuários
-WHISPER_PACKET = "Whisper"  # {in:Whisper}: sussurro mostrado só no seu cliente
+WHISPER_PACKET = "Whisper"  # {in:Whisper}: sussurro recebido (ou mostrado só no seu cliente)
+WHISPER_OUT_PACKET = "Whisper"  # {out:Whisper}: sussurro que você envia
+CHAT_PACKET = "Chat"  # {in:Chat}: alguém falou no quarto
+SHOUT_PACKET = "Shout"  # {in:Shout}: alguém gritou no quarto
+CHAT_OUT_PACKET = "Chat"  # {out:Chat}: você falou
+SHOUT_OUT_PACKET = "Shout"  # {out:Shout}: você gritou
+START_TYPING_PACKET = "StartTyping"  # {out:StartTyping}: você começou a digitar
+CANCEL_TYPING_PACKET = "CancelTyping"  # {out:CancelTyping}: você parou de digitar
+USER_OBJECT_PACKET = "UserObject"  # {in:UserObject}: seus dados, enviados no login
 
 #: Valor de y no pacote Expression que corresponde a acenar.
 EXPRESSION_ACENO = 1
 
 #: Texto que precisa estar no motto para o aceno ser avisado.
 MOTTO_FILTRO = "DIC"
+
+#: Som tocado junto com o piscar da janela. None desliga o som.
+SOM_ALERTA: str | None = "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga"
+
+#: Segundos de pausa entre um toque e outro, enquanto a janela do Habbo
+#: não for aberta.
+INTERVALO_SOM = 0.5
+
+#: Avisos que podem ser ligados e desligados por comando no chat.
+#: Todos começam ligados.
+avisos_ativos = {
+    "aceno": True,  # alguém com MOTTO_FILTRO acenou
+    "sussurro": True,  # alguém sussurrou com você
+    "fala": True,  # alguém falou DISTANCIA_ATRAS blocos atrás de você
+}
+
+#: Comando digitado no chat -> aviso que ele liga/desliga.
+COMANDOS = {f":{nome}": nome for nome in avisos_ativos}
+
+#: Comando que mostra o estado de todos os avisos.
+COMANDO_STATUS = ":status"
+
+#: Quando True, os outros não veem o balão de "digitando..." sobre você.
+BLOQUEAR_DIGITANDO = True
+
+#: Quando True, toda fala normal que você envia vira grito.
+FORCAR_SHOUT = True
+
+#: Falas que começam com isto são comandos (ex.: ":sit") e seguem como
+#: fala normal: o hotel pode não reconhecer comandos enviados como grito.
+PREFIXO_COMANDO = ":"
+
+#: A quantos blocos atrás de você uma fala dispara o aviso.
+DISTANCIA_ATRAS = 2
+
+#: Direção do corpo no Habbo (0 a 7) -> passo (dx, dy) de um bloco para a
+#: frente. 0 = norte (y diminui), 2 = leste (x aumenta), e assim por diante
+#: no sentido horário, com as diagonais nos ímpares.
+PASSO_POR_DIRECAO = {
+    0: (0, -1),
+    1: (1, -1),
+    2: (1, 0),
+    3: (1, 1),
+    4: (0, 1),
+    5: (-1, 1),
+    6: (-1, 0),
+    7: (-1, -1),
+}
 
 
 # --------------------------------------------------------------------------
@@ -54,6 +111,8 @@ _CORES = {
     "EXPR": "\033[33m",  # amarelo
     "MOTTO": "\033[34m",  # azul
     "AVISO": "\033[91m",  # vermelho claro
+    "WHISPER": "\033[95m",  # rosa
+    "ATRAS": "\033[93m",  # amarelo claro
 }
 _RESET = "\033[0m"
 _USAR_COR = sys.stdout.isatty()
@@ -91,6 +150,9 @@ class Usuario:
     indice: int
     x: int
     y: int
+    #: Direção do corpo (0 a 7, ver PASSO_POR_DIRECAO). None até chegar o
+    #: primeiro UserUpdate com a pessoa.
+    direcao: int | None = None
 
     def descrever(self) -> str:
         """Formata o usuário em uma linha: nick, id e motto."""
@@ -104,11 +166,32 @@ def regiao(x: int, y: int) -> str:
     return "?"
 
 
+def atras_de(eu: Usuario, outro: Usuario, distancia: int = DISTANCIA_ATRAS) -> bool:
+    """True se outro está exatamente `distancia` blocos atrás de eu, na
+    direção oposta à que eu está virado."""
+    if eu.direcao is None:
+        return False
+    dx, dy = PASSO_POR_DIRECAO[eu.direcao]
+    return (outro.x, outro.y) == (eu.x - dx * distancia, eu.y - dy * distancia)
+
+
 class Quarto:
     """Os jogadores do quarto atual, acessíveis por índice no quarto."""
 
     def __init__(self) -> None:
         self._por_indice: dict[int, Usuario] = {}
+        #: Seu user_id. Vale para a sessão inteira, não só para este
+        #: quarto, por isso limpar() não o apaga.
+        self.meu_id: int | None = None
+
+    def eu(self) -> Usuario | None:
+        """Você, se já se sabe quem é e você está na lista deste quarto."""
+        if self.meu_id is None:
+            return None
+        for usuario in self._por_indice.values():
+            if usuario.user_id == self.meu_id:
+                return usuario
+        return None
 
     @property
     def usuarios(self) -> list[Usuario]:
@@ -198,21 +281,128 @@ def piscar_janela(id_janela: str) -> None:
         )
 
 
-def piscar_habbo() -> None:
-    """Pisca a janela do Habbo interceptado. Erros viram aviso no log."""
+def janela_em_foco(id_janela: str) -> bool:
+    """True se a janela é a ativa agora (a que você está usando).
+
+    wmctrl escreve o ID com zeros à esquerda (0x06000003) e xprop sem
+    (0x6000003), por isso a comparação é numérica.
+    """
+    saida = subprocess.run(
+        ["xprop", "-root", "_NET_ACTIVE_WINDOW"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    # Formato: _NET_ACTIVE_WINDOW(WINDOW): window id # 0x520157a
+    return int(saida.rsplit("#", 1)[-1].strip(), 16) == int(id_janela, 16)
+
+
+def piscar_habbo() -> str | None:
+    """Pisca a janela do Habbo interceptado e devolve o ID dela.
+
+    Erros viram aviso no log e o retorno é None.
+    """
     try:
         id_janela = janela_do_habbo()
         if id_janela is None:
             log("AVISO", "Janela do Habbo conectada ao G-Earth não encontrada")
-            return
+            return None
         piscar_janela(id_janela)
+        return id_janela
     except (OSError, subprocess.CalledProcessError) as erro:
         log("AVISO", f"Não foi possível piscar a janela do Habbo: {erro}")
+        return None
+
+
+def tocar_som(arquivo: str) -> bool:
+    """Toca um arquivo de som pelo servidor de áudio da sessão (paplay).
+
+    Espera o som terminar. Devolve False se não conseguiu tocar.
+    """
+    try:
+        subprocess.run(["paplay", arquivo], check=True, capture_output=True)
+        return True
+    except (OSError, subprocess.CalledProcessError) as erro:
+        log("AVISO", f"Não foi possível tocar o som: {erro}")
+        return False
+
+
+def _deve_continuar_tocando(id_janela: str | None) -> bool:
+    """Continua enquanto a janela do Habbo existir e não estiver em foco.
+
+    Para também se não der para saber (erro no xprop, janela fechada ou
+    cliente desconectado do G-Earth), para nunca tocar sem fim.
+    """
+    if id_janela is None:
+        return False
+    try:
+        return janela_do_habbo() == id_janela and not janela_em_foco(id_janela)
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return False
+
+
+#: Garante um só alarme tocando por vez: avisos que chegam enquanto ele
+#: toca só fazem a janela piscar de novo.
+_alarme_tocando = threading.Lock()
+
+
+def _alertar() -> None:
+    id_janela = piscar_habbo()
+    if SOM_ALERTA is None or not _alarme_tocando.acquire(blocking=False):
+        return
+    try:
+        # Toca ao menos uma vez, mesmo com a janela já aberta.
+        while tocar_som(SOM_ALERTA) and _deve_continuar_tocando(id_janela):
+            time.sleep(INTERVALO_SOM)
+    finally:
+        _alarme_tocando.release()
+
+
+def alertar() -> None:
+    """Pisca a janela do Habbo e toca o som de alerta até ela ser aberta.
+
+    Roda em outra thread: os interceptadores seguram o pacote até
+    terminar, e ss/wmctrl/paplay levam de milissegundos a segundos.
+    """
+    threading.Thread(target=_alertar, daemon=True).start()
 
 
 # --------------------------------------------------------------------------
 # Avisos
 # --------------------------------------------------------------------------
+
+
+class TextosPendentes:
+    """Textos que você (ou a extensão) acabou de enviar, à espera da cópia
+    que o servidor devolve. Cada texto é consumido na primeira chegada.
+
+    É assim que se reconhece um pacote {in:...} como sendo seu: o hotel
+    devolve suas falas e sussurros com o mesmo texto.
+    """
+
+    def __init__(self, limite: int = 50) -> None:
+        self._textos: list[str] = []
+        self._lock = threading.Lock()  # interceptadores rodam em threads
+        self._limite = limite
+
+    def adicionar(self, texto: str) -> None:
+        with self._lock:
+            self._textos.append(texto)
+            del self._textos[: -self._limite]  # não cresce sem limite
+
+    def consumir(self, texto: str) -> bool:
+        """True (e esquece o texto) se ele estava pendente."""
+        with self._lock:
+            if texto in self._textos:
+                self._textos.remove(texto)
+                return True
+            return False
+
+
+#: Sussurros que não devem disparar o aviso: os que esta extensão mostra
+#: (aviso de aceno) e os que você mesmo enviou.
+_whispers_meus = TextosPendentes()
+
+#: Falas e gritos que você enviou; a cópia revela seu índice no quarto.
+_falas_minhas = TextosPendentes()
 
 
 def enviar_whisper(texto: str) -> None:
@@ -222,20 +412,38 @@ def enviar_whisper(texto: str) -> None:
     """
     if _ext is None:
         return
+    _whispers_meus.adicionar(texto)
     _ext.send_to_client(HPacket(WHISPER_PACKET, 104, texto, 0, 210, 0, -1, 104, -1))
 
 
-def avisar_aceno(usuario: Usuario) -> None:
-    """Avisa que o usuário acenou: no terminal, por whisper e piscando a janela."""
-    log(
-        "EXPR",
-        f"{usuario.nick} (id={usuario.user_id}) acenou de {regiao(usuario.x, usuario.y)} "
-        f"(x={usuario.x}, y={usuario.y})",
-    )
-    enviar_whisper(f"{usuario.nick} acenou!")
-    # Em outra thread: o pacote Expression fica parado até este
-    # interceptador terminar, e chamar ss/wmctrl leva alguns milissegundos.
-    threading.Thread(target=piscar_habbo, daemon=True).start()
+def avisar_aceno(usuario: Usuario | None, indice: int) -> None:
+    """Avisa que alguém acenou: terminal, whisper, janela piscando e som.
+
+    usuario é None quando quem acenou não está na lista (ex.: já estava no
+    quarto antes de a extensão iniciar); aí o aviso no jogo é genérico.
+    """
+    if not avisos_ativos["aceno"]:
+        return
+    if usuario is None:
+        log("EXPR", f"Alguém acenou (índice={indice}, fora da lista)")
+        enviar_whisper("Alguém acenou.")
+    else:
+        log(
+            "EXPR",
+            f"{usuario.nick} (id={usuario.user_id}) acenou de {regiao(usuario.x, usuario.y)} "
+            f"(x={usuario.x}, y={usuario.y})",
+        )
+        enviar_whisper(f"{usuario.nick} acenou!")
+    alertar()
+
+
+def avisar_fala_atras(usuario: Usuario, texto: str) -> None:
+    """Avisa que alguém falou atrás de você: terminal, whisper, janela e som."""
+    if not avisos_ativos["fala"]:
+        return
+    log("ATRAS", f'{usuario.nick} (id={usuario.user_id}) falou atrás de você: "{texto}"')
+    enviar_whisper(f"{usuario.nick} falou atrás de você!")
+    alertar()
 
 
 # --------------------------------------------------------------------------
@@ -301,7 +509,7 @@ _aviso_user_update_dado = False
 
 
 def on_user_update(message: HMessage) -> None:
-    """{in:UserUpdate}: atualiza a posição dos jogadores.
+    """{in:UserUpdate}: atualiza a posição e a direção dos jogadores.
 
     Formato padrão do Habbo, repetido {i:quantidade} vezes:
     {i:índice}{i:x}{i:y}{s:z}{i:cabeça}{i:corpo}{s:ação}
@@ -317,10 +525,12 @@ def on_user_update(message: HMessage) -> None:
             raise ValueError(f"quantidade={quantidade}")
         novas = []
         for _ in range(quantidade):
-            indice, x, y, _z, _cabeca, _corpo, _acao = packet.read("iiisiis")
+            indice, x, y, _z, _cabeca, corpo, _acao = packet.read("iiisiis")
             if not (0 <= x <= _MAX_COORD and 0 <= y <= _MAX_COORD):
                 raise ValueError(f"x={x}, y={y}")
-            novas.append((indice, x, y))
+            if corpo not in PASSO_POR_DIRECAO:
+                raise ValueError(f"direção={corpo}")
+            novas.append((indice, x, y, corpo))
     except (ValueError, IndexError, UnicodeDecodeError) as erro:
         if not _aviso_user_update_dado:
             _aviso_user_update_dado = True
@@ -328,10 +538,10 @@ def on_user_update(message: HMessage) -> None:
         return
 
     # Só aplica depois de ler o pacote inteiro sem erro.
-    for indice, x, y in novas:
+    for indice, x, y, corpo in novas:
         usuario = quarto.por_indice(indice)
         if usuario is not None:
-            usuario.x, usuario.y = x, y
+            usuario.x, usuario.y, usuario.direcao = x, y, corpo
 
 
 def on_room_changed(_message: HMessage) -> None:
@@ -340,20 +550,164 @@ def on_room_changed(_message: HMessage) -> None:
     log("QUARTO", "Entrou em um novo quarto; lista de usuários zerada")
 
 
+def on_whisper_enviado(message: HMessage) -> None:
+    """{out:Whisper}: {s:"destinatário mensagem"}{i:balão}.
+
+    Comandos da extensão (ex.: sussurrar ":status" para alguém) são
+    executados e bloqueados: o destinatário não recebe nada. As demais
+    mensagens são guardadas para reconhecer a cópia que o servidor devolve.
+    """
+    _destinatario, _, mensagem = utf8(message.packet.read_string()).partition(" ")
+    if executar_comando(mensagem):
+        message.is_blocked = True
+        return
+    _whispers_meus.adicionar(mensagem)
+
+
+def on_whisper(message: HMessage) -> None:
+    """{in:Whisper}: {i:índice de quem falou}{s:texto}{i:gesto}{i:balão}...
+
+    Alerta para sussurros de outros jogadores e de fontes desconhecidas
+    (índice que não está na lista). Só não alerta quando o índice é o seu,
+    como nos wireds que sussurram para você: esses aparecem só no
+    terminal, sem som nem janela piscando.
+    """
+    indice, texto = message.packet.read("is")
+    texto = utf8(texto)
+    if _whispers_meus.consumir(texto) or not avisos_ativos["sussurro"]:
+        return
+    usuario = quarto.por_indice(indice)
+    if usuario is not None and usuario is quarto.eu():
+        log("WHISPER", f'(ignorado, veio do seu próprio índice): "{texto}"')
+        return
+    quem = f"{usuario.nick} (id={usuario.user_id})" if usuario else f"(fonte desconhecida, índice={indice})"
+    log("WHISPER", f'{quem}: "{texto}"')
+    alertar()
+
+
+def _definir_meu_id(user_id: int, origem: str) -> None:
+    if quarto.meu_id != user_id:
+        quarto.meu_id = user_id
+        eu = quarto.eu()
+        nome = eu.nick if eu else "?"
+        log("INFO", f"Você é {nome} (id={user_id}), identificado por {origem}")
+
+
+def on_user_object(message: HMessage) -> None:
+    """{in:UserObject}: {i:seu id}{s:seu nick}... chega no login."""
+    user_id, _nick = message.packet.read("is")
+    _definir_meu_id(user_id, "UserObject")
+
+
+def _estado(nome: str) -> str:
+    return "ativado" if avisos_ativos[nome] else "desativado"
+
+
+def texto_status() -> str:
+    """Ex.: "Aceno: desativado / Sussurro: ativado / Fala: ativado"."""
+    return " / ".join(f"{nome.capitalize()}: {_estado(nome)}" for nome in avisos_ativos)
+
+
+def on_digitando(message: HMessage) -> None:
+    """{out:StartTyping} / {out:CancelTyping}: não deixa o servidor saber
+    que você está digitando, então o balão de "..." não aparece."""
+    if BLOQUEAR_DIGITANDO:
+        message.is_blocked = True
+
+
+def executar_comando(texto: str) -> bool:
+    """Se o texto é um comando da extensão, executa e devolve True; senão
+    devolve False. As respostas vão por whisper local: só aparecem no seu
+    cliente, nada vai ao servidor.
+
+    :status mostra o estado dos avisos; :aceno, :sussurro e :fala
+    ativam/desativam o aviso correspondente.
+    """
+    comando = texto.strip().lower()
+    if comando == COMANDO_STATUS:
+        status = texto_status()
+        log("INFO", status)
+        enviar_whisper(status)
+        return True
+    nome = COMANDOS.get(comando)
+    if nome is None:
+        return False
+    avisos_ativos[nome] = not avisos_ativos[nome]
+    log("INFO", f"Aviso de {nome} {_estado(nome)}")
+    enviar_whisper(f"Aviso de {nome}: {_estado(nome)}")
+    return True
+
+
+def on_fala_enviada(message: HMessage) -> None:
+    """{out:Shout}: {s:texto}{i:balão}...
+
+    Comandos da extensão são bloqueados. Os demais textos são guardados
+    para reconhecer a cópia e descobrir seu índice.
+    """
+    texto = utf8(message.packet.read_string())
+    if executar_comando(texto):
+        message.is_blocked = True
+        return
+    _falas_minhas.adicionar(texto)
+
+
+def on_chat_enviado(message: HMessage) -> None:
+    """{out:Chat}: {s:texto}{i:balão}{i:...}.
+
+    Executa os comandos da extensão (bloqueando a mensagem) e troca a fala
+    normal por grito: bloqueia o original e envia {out:Shout}{s:texto}{i:balão}.
+    """
+    texto_bruto, balao = message.packet.read("si")
+    texto = utf8(texto_bruto)
+    # Comandos primeiro: bloqueados, nunca chegam ao servidor.
+    if executar_comando(texto):
+        message.is_blocked = True
+        return
+    if not FORCAR_SHOUT or _ext is None or texto.startswith(PREFIXO_COMANDO):
+        _falas_minhas.adicionar(texto)
+        return
+    message.is_blocked = True
+    # A cópia que voltar (como {in:Shout}) ainda identifica você.
+    _falas_minhas.adicionar(texto)
+    _ext.send_to_server(HPacket(SHOUT_OUT_PACKET, texto, balao))
+    log("INFO", f'Fala enviada como grito: "{texto}"')
+
+
+def on_fala(message: HMessage) -> None:
+    """{in:Chat} / {in:Shout}: {i:índice de quem falou}{s:texto}{i:gesto}...
+
+    Avisa se quem falou está DISTANCIA_ATRAS blocos atrás de você.
+    """
+    indice, texto = message.packet.read("is")
+    texto = utf8(texto)
+    usuario = quarto.por_indice(indice)
+
+    if _falas_minhas.consumir(texto):
+        # Cópia da sua própria fala: o índice dela é o seu.
+        if usuario is not None:
+            _definir_meu_id(usuario.user_id, "sua fala no chat")
+        return
+
+    eu = quarto.eu()
+    if usuario is None or eu is None or usuario is eu:
+        return
+    if atras_de(eu, usuario):
+        avisar_fala_atras(usuario, texto)
+
+
 def on_expression(message: HMessage) -> None:
     """{in:Expression}: {i:índice no quarto}{i:tipo}.
 
-    Só avisa o aceno de quem tem MOTTO_FILTRO no motto.
+    Avisa o aceno de quem tem MOTTO_FILTRO no motto, e também o de quem
+    não está na lista: sem motto conhecido, não dá para filtrar.
     """
     indice, tipo = message.packet.read("ii")
     if tipo != EXPRESSION_ACENO:
         return
-    # Quem não está na lista (pet, bot, ou alguém que já estava no quarto
-    # antes de a extensão iniciar) não tem motto conhecido: é ignorado.
     usuario = quarto.por_indice(indice)
-    if usuario is None or MOTTO_FILTRO not in usuario.motto:
+    if usuario is not None and MOTTO_FILTRO not in usuario.motto:
         return
-    avisar_aceno(usuario)
+    avisar_aceno(usuario, indice)
 
 
 def main() -> None:
@@ -376,6 +730,15 @@ def main() -> None:
     ext.intercept(Direction.TO_CLIENT, on_user_change, USER_CHANGE_PACKET)
     ext.intercept(Direction.TO_CLIENT, on_user_update, USER_UPDATE_PACKET)
     ext.intercept(Direction.TO_CLIENT, on_room_changed, ROOM_READY_PACKET)
+    ext.intercept(Direction.TO_CLIENT, on_whisper, WHISPER_PACKET)
+    ext.intercept(Direction.TO_SERVER, on_whisper_enviado, WHISPER_OUT_PACKET)
+    ext.intercept(Direction.TO_CLIENT, on_user_object, USER_OBJECT_PACKET)
+    ext.intercept(Direction.TO_CLIENT, on_fala, CHAT_PACKET)
+    ext.intercept(Direction.TO_CLIENT, on_fala, SHOUT_PACKET)
+    ext.intercept(Direction.TO_SERVER, on_chat_enviado, CHAT_OUT_PACKET)
+    ext.intercept(Direction.TO_SERVER, on_digitando, START_TYPING_PACKET)
+    ext.intercept(Direction.TO_SERVER, on_digitando, CANCEL_TYPING_PACKET)
+    ext.intercept(Direction.TO_SERVER, on_fala_enviada, SHOUT_OUT_PACKET)
 
     ext.start()
 
