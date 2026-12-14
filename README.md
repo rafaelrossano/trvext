@@ -16,7 +16,8 @@ happens around you.
 - **Hidden typing**: other players never see your "typing..." bubble.
 
 Alerts are shown as a local whisper (only you see it), flash the Habbo
-window's taskbar entry and ring until you open the window.
+window's taskbar entry and, while the Habbo window is not focused (minimized
+or behind another window), ring until you open it.
 
 ## Chat commands
 

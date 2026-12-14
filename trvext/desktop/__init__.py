@@ -24,7 +24,7 @@ DEFAULT_SOUND: Path = _backend.DEFAULT_SOUND
 
 
 class DesktopAlerter:
-    """Flashes the Habbo window and rings until the user opens it.
+    """Flashes the Habbo window and rings while it is not focused.
 
     Only one ringing loop runs at a time: alerts raised while it rings only
     flash the window again.
@@ -50,14 +50,17 @@ class DesktopAlerter:
         threading.Thread(target=self._run_alert, daemon=True).start()
 
     def _run_alert(self) -> None:
-        """Flash the window, then ring until it is focused."""
+        """Flash the window, then ring while it is not focused.
+
+        Nothing rings if the user is already looking at the Habbo window.
+        """
         window_id = self._flash_habbo_window()
         sound = self._sound
         if sound is None or not self._ringing.acquire(blocking=False):
             return
         try:
-            # Ring at least once, even if the window is already focused.
-            while self._play(sound) and self._should_keep_ringing(window_id):
+            # Check before every ring, the first one included.
+            while self._should_ring(window_id) and self._play(sound):
                 time.sleep(self._interval)
         finally:
             self._ringing.release()
@@ -96,8 +99,8 @@ class DesktopAlerter:
             return False
 
     @staticmethod
-    def _should_keep_ringing(window_id: "_backend.WindowId | None") -> bool:
-        """Decide whether the sound should play again.
+    def _should_ring(window_id: "_backend.WindowId | None") -> bool:
+        """Decide whether the sound should play (again).
 
         Stops whenever the answer is uncertain (unknown window, tool error,
         window closed or client disconnected) so it never rings forever.
