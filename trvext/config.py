@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from trvext import __version__
+from trvext.desktop import DEFAULT_SOUND
 
 #: Metadata shown by G-Earth in its extensions list.
 EXTENSION_INFO = {
@@ -69,6 +70,7 @@ class Settings:
         game_command_prefix: Prefix of the hotel's own chat commands (e.g.
             ``:sit``); these are never converted to shouts.
         alert_sound: Sound played on alerts, or ``None`` to disable sound.
+            Defaults to a system sound; on Windows it must be a WAV file.
         sound_interval: Pause, in seconds, between repetitions of the alert
             sound while the Habbo window is not focused.
     """
@@ -78,7 +80,5 @@ class Settings:
     force_shout: bool = True
     block_typing: bool = True
     game_command_prefix: str = ":"
-    alert_sound: Path | None = Path(
-        "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga"
-    )
+    alert_sound: Path | None = DEFAULT_SOUND
     sound_interval: float = 0.5

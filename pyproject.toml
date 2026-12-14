@@ -1,7 +1,7 @@
 [project]
 name = "trvext"
 version = "0.2.0"
-description = "G-Earth extension that tracks room players and raises alerts"
+description = "Torvi G-Earth Extension"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["g-python"]
@@ -13,5 +13,5 @@ trvext = "trvext.extension:main"
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools]
-packages = ["trvext"]
+[tool.setuptools.packages.find]
+include = ["trvext*"]
