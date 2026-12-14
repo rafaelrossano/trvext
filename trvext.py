@@ -1,6 +1,8 @@
 """Extensão trvext para o G-Earth: acompanha quem está no quarto e avisa acenos."""
 
+import subprocess
 import sys
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -144,6 +146,71 @@ _ext: Extension | None = None
 
 
 # --------------------------------------------------------------------------
+# Janela do Habbo (Linux/X11, usa ss e wmctrl)
+# --------------------------------------------------------------------------
+
+
+def _pids_conectados_ao_g_earth() -> set[int]:
+    """PIDs de clientes Habbo com conexão aberta para 127.0.0.1.
+
+    O cliente interceptado conversa com o G-Earth na máquina local; um
+    cliente aberto sem G-Earth conecta direto no servidor do hotel. É
+    assim que se distingue qual das janelas do Habbo é a certa.
+    """
+    saida = subprocess.run(
+        ["ss", "-tnpH", "state", "established"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    pids = set()
+    for linha in saida.splitlines():
+        # Colunas: Recv-Q Send-Q Local Remoto users:(("Habbo",pid=123,fd=20))
+        colunas = linha.split()
+        if len(colunas) < 5 or not colunas[3].startswith("127.") or '"Habbo"' not in colunas[4]:
+            continue
+        pids.add(int(colunas[4].split("pid=")[1].split(",")[0]))
+    return pids
+
+
+def janela_do_habbo() -> str | None:
+    """ID X11 da janela do cliente Habbo interceptado pelo G-Earth."""
+    pids = _pids_conectados_ao_g_earth()
+    saida = subprocess.run(
+        ["wmctrl", "-lp"], capture_output=True, text=True, check=True
+    ).stdout
+    for linha in saida.splitlines():
+        # Colunas: id_janela desktop pid máquina título...
+        colunas = linha.split(maxsplit=3)
+        if len(colunas) >= 3 and colunas[2].isdigit() and int(colunas[2]) in pids:
+            return colunas[0]
+    return None
+
+
+def piscar_janela(id_janela: str) -> None:
+    """Faz o ícone da janela piscar na barra de tarefas até ela ganhar foco.
+
+    Tira e põe de novo a marca "pedindo atenção": se ela já estivesse
+    ativa (de um aceno anterior), só pôr de novo não faria piscar.
+    """
+    for acao in ("remove", "add"):
+        subprocess.run(
+            ["wmctrl", "-i", "-r", id_janela, "-b", f"{acao},demands_attention"],
+            check=True,
+        )
+
+
+def piscar_habbo() -> None:
+    """Pisca a janela do Habbo interceptado. Erros viram aviso no log."""
+    try:
+        id_janela = janela_do_habbo()
+        if id_janela is None:
+            log("AVISO", "Janela do Habbo conectada ao G-Earth não encontrada")
+            return
+        piscar_janela(id_janela)
+    except (OSError, subprocess.CalledProcessError) as erro:
+        log("AVISO", f"Não foi possível piscar a janela do Habbo: {erro}")
+
+
+# --------------------------------------------------------------------------
 # Avisos
 # --------------------------------------------------------------------------
 
@@ -159,13 +226,16 @@ def enviar_whisper(texto: str) -> None:
 
 
 def avisar_aceno(usuario: Usuario) -> None:
-    """Avisa que o usuário acenou: no terminal e por whisper."""
+    """Avisa que o usuário acenou: no terminal, por whisper e piscando a janela."""
     log(
         "EXPR",
         f"{usuario.nick} (id={usuario.user_id}) acenou de {regiao(usuario.x, usuario.y)} "
         f"(x={usuario.x}, y={usuario.y})",
     )
     enviar_whisper(f"{usuario.nick} acenou!")
+    # Em outra thread: o pacote Expression fica parado até este
+    # interceptador terminar, e chamar ss/wmctrl leva alguns milissegundos.
+    threading.Thread(target=piscar_habbo, daemon=True).start()
 
 
 # --------------------------------------------------------------------------
